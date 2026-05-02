@@ -1,0 +1,20 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light dark;
+}
+
+html, body {
+  height: 100%;
+  background: #fafaf9;
+  color: #1c1917;
+}
+
+@media (prefers-color-scheme: dark) {
+  html, body {
+    background: #0c0a09;
+    color: #fafaf9;
+  }
+}
