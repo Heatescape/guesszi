@@ -1,61 +1,76 @@
-import OpenAI from "openai";
+// Client-side embedding pipeline using transformers.js + BAAI bge-small-zh-v1.5.
+// Model is downloaded on first use (~100MB) and cached in browser IndexedDB.
+// Subsequent visits load from cache instantly.
 
-let client: OpenAI | null = null;
+let pipelinePromise: Promise<unknown> | null = null;
 
-function getClient(): OpenAI {
-  if (!client) {
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-      throw new Error("OPENAI_API_KEY is not set in environment.");
-    }
-    client = new OpenAI({ apiKey });
+type FeatureExtractionPipeline = (
+  text: string,
+  options?: { pooling?: "mean" | "cls" | "none"; normalize?: boolean }
+) => Promise<{ data: Float32Array | number[] }>;
+
+async function loadPipeline(): Promise<FeatureExtractionPipeline> {
+  if (typeof window === "undefined") {
+    throw new Error("loadPipeline called on server — embeddings only run in browser.");
   }
-  return client;
+
+  if (!pipelinePromise) {
+    pipelinePromise = (async () => {
+      const transformers = await import("@xenova/transformers");
+      // env config: skip remote files on missing, allow IndexedDB cache
+      transformers.env.allowLocalModels = false;
+      transformers.env.useBrowserCache = true;
+
+      const pipeline = await transformers.pipeline(
+        "feature-extraction",
+        "Xenova/bge-small-zh-v1.5"
+      );
+      return pipeline as unknown as FeatureExtractionPipeline;
+    })();
+  }
+  return pipelinePromise as Promise<FeatureExtractionPipeline>;
 }
 
-// In-memory cache of word -> embedding. Keyed by lowercase word.
-// Persists for the lifetime of the Node process. Saves significant
-// API cost since target embedding stays constant for the day.
+// In-memory embedding cache: word -> normalized embedding vector
 const embeddingCache = new Map<string, number[]>();
 
 export async function getEmbedding(word: string): Promise<number[]> {
-  const key = word.trim().toLowerCase();
+  const key = word.trim();
   const cached = embeddingCache.get(key);
   if (cached) return cached;
 
-  const openai = getClient();
-  const res = await openai.embeddings.create({
-    model: "text-embedding-3-small",
-    input: word,
-  });
-  const vec = res.data[0].embedding;
-  embeddingCache.set(key, vec);
-  return vec;
+  const pipeline = await loadPipeline();
+  const result = await pipeline(key, { pooling: "mean", normalize: true });
+  const arr = Array.from(result.data as Float32Array | number[]) as number[];
+  embeddingCache.set(key, arr);
+  return arr;
 }
 
 export function cosineSimilarity(a: number[], b: number[]): number {
   if (a.length !== b.length) {
     throw new Error(`Embedding length mismatch: ${a.length} vs ${b.length}`);
   }
+  // bge models output normalized vectors when normalize:true,
+  // so dot product = cosine similarity.
   let dot = 0;
-  let na = 0;
-  let nb = 0;
   for (let i = 0; i < a.length; i++) {
     dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
   }
-  const denom = Math.sqrt(na) * Math.sqrt(nb);
-  if (denom === 0) return 0;
-  return dot / denom;
+  return dot;
 }
 
-// Convert raw cosine similarity (typically 0.3-1.0 for related Chinese words)
-// to a player-friendly 0-100% scale. Linear remap from [0.30, 1.00] to [0, 100].
-// Below 0.30 clamps to 0 (treated as "outside word space").
+// Map raw cosine similarity to player-facing 0-100% scale.
+// bge-small-zh on Chinese pairs typically lands in [0.30, 1.00].
+// Linear remap: 0.30 -> 0%, 1.00 -> 100%.
 export function similarityToPercent(cos: number): number {
   const FLOOR = 0.30;
   if (cos <= FLOOR) return 0;
   const pct = ((cos - FLOOR) / (1 - FLOOR)) * 100;
   return Math.min(100, Math.max(0, pct));
+}
+
+// Pre-warm: load model in background. Returns a promise the caller
+// can show progress against, but doesn't block other code paths.
+export function warmupModel(): Promise<unknown> {
+  return loadPipeline();
 }
